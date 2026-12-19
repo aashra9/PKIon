@@ -1,0 +1,39 @@
+services:
+  api:
+    build: .
+    image: pkion:local
+    ports:
+      # Localhost only: this API is a demo, not a public service.
+      - "127.0.0.1:8000:8000"
+    environment:
+      PKION_HOME: /data/pki
+      # Set this to require a bearer token on state-changing requests.
+      PKION_API_TOKEN: ${PKION_API_TOKEN:-}
+      PKION_ISSUER: ${PKION_ISSUER:-local}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      VAULT_PKI_MOUNT: ${VAULT_PKI_MOUNT:-pki}
+      VAULT_PKI_ROLE: ${VAULT_PKI_ROLE:-pkion}
+    volumes:
+      - pki-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Optional dev-mode Vault for exercising PKION_ISSUER=vault:
+  #   docker compose --profile vault up -d vault
+  vault:
+    image: hashicorp/vault:1.15
+    profiles: ["vault"]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports:
+      - "127.0.0.1:8200:8200"
+    cap_add:
+      - IPC_LOCK
+
+volumes:
+  pki-data:

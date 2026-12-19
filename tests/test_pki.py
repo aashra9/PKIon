@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -9,10 +10,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from pkion import store
-from pkion.audit import audit_log_path
+from pkion.audit import audit_log_path, verify_audit_log
 from pkion.ca import initialize_pki, load_certificate, load_private_key
 from pkion.issuance import issue_certificate
-from pkion.revocation import generate_crl, revoke
+from pkion.renewal import renew_certificate
+from pkion.revocation import generate_crl, generate_root_crl, revoke, revoke_intermediate
 from pkion.validation import RevokedCertificateError, verify_chain, verify_chain_or_raise
 
 
@@ -282,3 +284,142 @@ def test_audit_log_records_operations(pki_dir, make_csr):
     assert actions[0] == "initialize"
     assert "issue" in actions
     assert "revoke" in actions
+    assert verify_audit_log(pki_dir) == []
+
+
+def test_audit_log_detects_tampering(pki_dir, make_csr):
+    issue_certificate(pki_dir, make_csr())
+    lines = audit_log_path(pki_dir).read_text().splitlines()
+    tampered = lines[1].replace('"kind": "server"', '"kind": "client"')
+    assert tampered != lines[1]
+    lines[1] = tampered
+    audit_log_path(pki_dir).write_text("\n".join(lines) + "\n")
+    problems = verify_audit_log(pki_dir)
+    assert any("hash mismatch" in problem for problem in problems)
+
+
+def test_audit_log_detects_removed_event(pki_dir, make_csr):
+    issue_certificate(pki_dir, make_csr())
+    issue_certificate(pki_dir, make_csr())
+    lines = audit_log_path(pki_dir).read_text().splitlines()
+    audit_log_path(pki_dir).write_text("\n".join([lines[0], *lines[2:]]) + "\n")
+    problems = verify_audit_log(pki_dir)
+    assert any("chain broken" in problem for problem in problems)
+
+
+def test_renewal_links_serials_and_validates(pki_dir, make_csr):
+    old = issue_certificate(pki_dir, make_csr(dns_names=("a.local",)))
+    new = renew_certificate(pki_dir, old.serial_number, make_csr(dns_names=("a.local",)))
+    assert new.serial_number != old.serial_number
+    assert store.get_certificate(pki_dir, old.serial_number)["renewed_by"] == str(new.serial_number)
+    intermediate, root = _cas(pki_dir)
+    assert verify_chain(new, intermediate, root, hostname="a.local")
+    with pytest.raises(ValueError, match="already renewed"):
+        renew_certificate(pki_dir, old.serial_number, make_csr(dns_names=("a.local",)))
+
+
+def test_renewal_allows_san_subset_but_rejects_new_sans(pki_dir, make_csr):
+    old = issue_certificate(pki_dir, make_csr(dns_names=("a.local", "b.local")))
+    renew_certificate(pki_dir, old.serial_number, make_csr(dns_names=("a.local",)))
+    other = issue_certificate(pki_dir, make_csr(dns_names=("a.local",)))
+    with pytest.raises(ValueError, match="outside the original profile"):
+        renew_certificate(pki_dir, other.serial_number,
+                          make_csr(dns_names=("a.local", "evil.local")))
+
+
+def test_renewal_rejects_changed_common_name(pki_dir, make_csr):
+    old = issue_certificate(pki_dir, make_csr(common_name="a.local", dns_names=("a.local",)))
+    with pytest.raises(ValueError, match="common name"):
+        renew_certificate(pki_dir, old.serial_number,
+                          make_csr(common_name="b.local", dns_names=("a.local",)))
+
+
+def test_renewal_rejects_reused_key(pki_dir, make_csr):
+    csr = make_csr()
+    old = issue_certificate(pki_dir, csr)
+    with pytest.raises(ValueError, match="new key"):
+        renew_certificate(pki_dir, old.serial_number, csr)
+
+
+def test_renewal_rejects_revoked_certificate(pki_dir, make_csr):
+    old = issue_certificate(pki_dir, make_csr())
+    revoke(pki_dir, old.serial_number)
+    with pytest.raises(ValueError, match="revoked"):
+        renew_certificate(pki_dir, old.serial_number, make_csr())
+
+
+def test_renewal_unknown_serial(pki_dir, make_csr):
+    with pytest.raises(ValueError, match="not found"):
+        renew_certificate(pki_dir, 424242, make_csr())
+
+
+def test_expiring_scan(pki_dir, make_csr):
+    short = issue_certificate(pki_dir, make_csr(dns_names=("short.local",)), days=1)
+    issue_certificate(pki_dir, make_csr(dns_names=("long.local",)), days=90)
+    assert [entry["serial"] for entry in store.expiring(pki_dir, 30)] == [
+        str(short.serial_number)
+    ]
+    assert store.expiring(pki_dir, 0) == []
+
+
+def test_store_migrates_legacy_schema(tmp_path):
+    pki = tmp_path / "pki"
+    pki.mkdir()
+    conn = sqlite3.connect(store.store_path(pki))
+    conn.executescript("""
+        CREATE TABLE certificates (
+            serial TEXT PRIMARY KEY, subject TEXT NOT NULL, kind TEXT NOT NULL,
+            sans TEXT NOT NULL, not_valid_before TEXT NOT NULL,
+            not_valid_after TEXT NOT NULL, issued_at TEXT NOT NULL
+        );
+        CREATE TABLE revocations (
+            serial TEXT PRIMARY KEY, revoked_at TEXT NOT NULL, reason TEXT NOT NULL
+        );
+        CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO certificates VALUES
+            ('7', 'CN=legacy', 'server', '[]', '2026-01-01T00:00:00+00:00',
+             '2027-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+    """)
+    conn.commit()
+    conn.close()
+
+    entries = store.list_certificates(pki)
+    assert entries[0]["serial"] == "7"
+    assert entries[0]["renewed_by"] is None
+    assert entries[0]["profile"] == {}
+    conn = sqlite3.connect(store.store_path(pki))
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    conn.close()
+
+
+def test_store_records_algorithm_metadata(pki_dir, make_csr):
+    leaf = issue_certificate(pki_dir, make_csr())
+    entry = store.get_certificate(pki_dir, leaf.serial_number)
+    assert entry["public_key_algorithm"] == "RSA-2048"
+    assert entry["signature_algorithm"] == "RSA-SHA256"
+
+
+def test_root_crl_revokes_intermediate(pki_dir, make_csr):
+    leaf = issue_certificate(pki_dir, make_csr())
+    intermediate, root = _cas(pki_dir)
+    root_crl = x509.load_pem_x509_crl(generate_root_crl(pki_dir))
+    assert verify_chain(leaf, intermediate, root, hostname="test.local",
+                        intermediate_crl=root_crl)
+
+    entry = revoke_intermediate(pki_dir, reason="key_compromise")
+    assert entry["reason"] == "key_compromise"
+    root_crl = x509.load_pem_x509_crl(generate_root_crl(pki_dir))
+    assert not verify_chain(leaf, intermediate, root, hostname="test.local",
+                            intermediate_crl=root_crl)
+
+    # Idempotent: the first reason wins.
+    assert revoke_intermediate(pki_dir, reason="superseded")["reason"] == "key_compromise"
+
+
+def test_root_crl_numbers_increase(pki_dir):
+    def root_crl_number() -> int:
+        crl = x509.load_pem_x509_crl(generate_root_crl(pki_dir))
+        return crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+
+    first = root_crl_number()
+    assert root_crl_number() == first + 1

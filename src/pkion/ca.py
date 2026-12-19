@@ -5,12 +5,25 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from cryptography.x509.oid import NameOID
 
 from . import store
 from .audit import record_event
+
+SupportedPrivateKey = (
+    rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey
+    | ed25519.Ed25519PrivateKey | ed448.Ed448PrivateKey
+)
+SupportedPublicKey = (
+    rsa.RSAPublicKey | ec.EllipticCurvePublicKey
+    | ed25519.Ed25519PublicKey | ed448.Ed448PublicKey
+)
+_SUPPORTED_PRIVATE_KEYS = (
+    rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey,
+    ed25519.Ed25519PrivateKey, ed448.Ed448PrivateKey,
+)
 
 
 def _key_password() -> bytes | None:
@@ -48,7 +61,7 @@ def _write_cert(path: Path, cert: x509.Certificate) -> None:
 
 
 def create_ca(subject: str, key_path: Path, cert_path: Path,
-              issuer_key: PrivateKeyTypes | None = None,
+              issuer_key: SupportedPrivateKey | None = None,
               issuer_cert: x509.Certificate | None = None,
               days: int = 3650) -> x509.Certificate:
     """Create a self-signed root if issuer is omitted; otherwise create an intermediate."""
@@ -88,8 +101,11 @@ def create_ca(subject: str, key_path: Path, cert_path: Path,
     return cert
 
 
-def load_private_key(path: Path) -> PrivateKeyTypes:
-    return serialization.load_pem_private_key(path.read_bytes(), password=_key_password())
+def load_private_key(path: Path) -> SupportedPrivateKey:
+    key = serialization.load_pem_private_key(path.read_bytes(), password=_key_password())
+    if not isinstance(key, _SUPPORTED_PRIVATE_KEYS):
+        raise TypeError(f"unsupported CA private key type: {type(key).__name__}")
+    return key
 
 
 def load_certificate(path: Path) -> x509.Certificate:

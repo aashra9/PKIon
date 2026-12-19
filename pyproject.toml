@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,10 @@ name = "pkion"
 dynamic = ["version"]
 description = "Educational enterprise PKI starter"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.11"
 classifiers = [
   "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Topic :: Security :: Cryptography",
 ]
@@ -20,6 +19,7 @@ dependencies = [
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",
   "pydantic>=2.6",
+  "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +33,7 @@ dev = [
   "pip-audit>=2.7",
   "pre-commit>=3.6",
 ]
+pqc = ["liboqs-python>=0.11"]
 
 [project.scripts]
 pkion = "pkion.cli:main"

@@ -3,25 +3,36 @@ from datetime import UTC, datetime
 from ipaddress import ip_address
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from cryptography.x509 import verification
+
+from .ca import SupportedPublicKey
 
 
 class RevokedCertificateError(ValueError):
     """Raised when a certificate appears on the supplied CRL."""
 
 
-def _server_subject(hostname: str):
+def _server_subject(hostname: str) -> verification.Subject:
     try:
         return verification.IPAddress(ip_address(hostname))
     except ValueError:
         return verification.DNSName(hostname)
 
 
+def _supported_public_key(cert: x509.Certificate) -> SupportedPublicKey:
+    public_key = cert.public_key()
+    if not isinstance(public_key, (rsa.RSAPublicKey, ec.EllipticCurvePublicKey,
+                                   ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+        raise ValueError(f"unsupported certificate public key type: {type(public_key).__name__}")
+    return public_key
+
+
 def _check_crl(cert: x509.Certificate, crl: x509.CertificateRevocationList,
                issuer: x509.Certificate) -> None:
     if cert.issuer != crl.issuer:
         raise ValueError("CRL was not issued by the certificate's issuer")
-    if not crl.is_signature_valid(issuer.public_key()):
+    if not crl.is_signature_valid(_supported_public_key(issuer)):
         raise ValueError("CRL signature is invalid")
     now = datetime.now(UTC)
     if crl.last_update_utc > now:
@@ -50,6 +61,7 @@ def verify_chain_or_raise(leaf: x509.Certificate, intermediate: x509.Certificate
     if mode not in {"server", "client"}:
         raise ValueError("mode must be 'server' or 'client'")
     builder = verification.PolicyBuilder().store(verification.Store([root]))
+    verifier: verification.ServerVerifier | verification.ClientVerifier
     if mode == "server":
         if hostname is None:
             raise ValueError("hostname is required for server-mode validation")
